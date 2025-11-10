@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=biomodal_new_plots
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=24
+#SBATCH --mem=200g
+#SBATCH --time=150:00:00
+#SBATCH --output=/mnt/BioScratch/wzhao/new.log
+
+set -euo pipefail
+export LC_ALL=C
+STEP="init"; STEP_T0=${EPOCHSECONDS:-$(date +%s)}
+log()  { printf '[%(%F %T)T] %s\n' -1 "$*"; }
+warn() { printf '[%(%F %T)T] ⚠  %s\n' -1 "$*" >&2; }
+fail() { printf '[%(%F %T)T] ❌  %s\n' -1 "$*" >&2; exit 1; }
+step(){ STEP="$*"; STEP_T0=${EPOCHSECONDS:-$(date +%s)}; log "▶ $STEP"; }
+step_ok(){ local now=${EPOCHSECONDS:-$(date +%s)}; log "✔ $STEP  (took $((now-STEP_T0))s)"; }
+trap 'rc=$?; [[ $rc -ne 0 ]] && printf "[%(%F %T)T] ❌  Failed during: %s (rc=%s)\n" -1 "$STEP" "$rc" >&2' ERR
+
+# ───────────────────────── Paths & params ─────────────────────────
+WORK_DIR="/mnt/bioadhoc/Groups/RaoLab/wzhao/jeffrey/jk_biomodal/jk_evoC_20250707_122801/igv/eu_heter/eu_heter_work_20250814_171333"
+OUTDIR="${WORK_DIR}/new_plots_2"              # results -> ${OUTDIR}/win5k_l2fc
+PC1_BG="${WORK_DIR}/mESC_E14_HiC_PC1_mean_norm.bedGraph"
+
+WIN_SIZE=5000
+MIN_CPG=5
+PSEUDO=0.001          # ε for log2FC = log2((treat+ε)/(WT+ε))
+XMAX_CAP=3.0          # cap for |x| after quantile heuristic (log2 scale)
+THREADS="${SLURM_CPUS_PER_TASK:-24}"
+export OMP_NUM_THREADS="$THREADS"
+export MPLBACKEND=Agg
+
+# ───────────────────────── 0) Context ─────────────────────────
+step "Environment & context"
+log "Host: $(hostname)"; log "Threads: $THREADS"
+log "WORK_DIR: $WORK_DIR"
+log "OUTDIR:   $OUTDIR (5kb results in ${OUTDIR}/win5k_l2fc)"
+log "PC1_BG:   $PC1_BG"
+mkdir -p "$OUTDIR/win5k_l2fc"; step_ok
+
+# ───────────────────────── 1) Conda ─────────────────────────
+step "Activate conda environment"
+if [[ -f /home/wzhao/miniconda3/etc/profile.d/conda.sh ]]; then
+  source /home/wzhao/miniconda3/etc/profile.d/conda.sh
+  conda activate bioinfo || warn "Could not activate 'bioinfo'; using system python"
+else
+  warn "Conda not found; using system python"
+fi
+log "Python: $(which python3)"
+python3 - <<'PYOK' >/dev/null 2>&1 || exit 1
+print("python ok")
+PYOK
+step_ok
+
+# ───────────────────────── 2) Validate inputs ─────────────────────────
+step "Validate required input files"
+[[ -s "$PC1_BG" ]] || fail "Missing PC1 bedGraph: $PC1_BG"
+declare -A CONDS=( ["WT"]="0-0" ["OSMI4"]="0-50" ["GlcN"]="6-0" ["OSMI4+GlcN"]="6-50" )
+mods=(mc hmc modc); missing=0
+for mod in "${mods[@]}"; do
+  for label in "${!CONDS[@]}"; do
+    f="${WORK_DIR}/${CONDS[$label]}_${mod}_pct_regions.tsv"
+    if [[ ! -s "$f" ]]; then warn "Missing: $f"; missing=1; else log "Found: $f"; fi
+  done
+done
+(( missing == 0 )) || fail "Some *_pct_regions.tsv files are missing."
+step_ok
+
+# ───────────────────────── 3) Write Python (log2FC + mean-of-window option) ─────────────────────────
+step "Write 5kb pooled plotting/QC script (log2FC + hexbin + mean-of-window)"
+PY_SCRIPT="${OUTDIR}/plot_pc1_log2fc_win5k.py"
+cat > "$PY_SCRIPT" <<'PYEOF'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+5-kb pooled visualization of PC1 vs log2FC (treatment vs WT).
+
+Per CpG:
+  l2fc_cpg = log2((meth_treat + eps) / (meth_WT + eps))
+
+Per 5-kb window (≥ min_cpg):
+  - l2fc_median        = median(l2fc_cpg)
+  - l2fc_mean          = mean(l2fc_cpg)
+  - l2fc_of_medians    = log2((median_treat + eps)/(median_WT + eps))
+  - l2fc_of_means      = log2((mean_treat   + eps)/(mean_WT   + eps))   <-- requested
+
+Primary plots: HEXBIN (log counts) + HIST2D (log) for:
+  • l2fc_median (robust default)
+  • l2fc_of_means (mean-of-window ratio)
+
+Each plot overlays running median with 10–90% band across PC1.
+"""
+
+import argparse, os, sys
+import numpy as np, pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
+
+def log(m): print(m, file=sys.stderr, flush=True)
+def add_chr(s): s=str(s); return s if s.startswith("chr") else "chr"+s
+
+def load_pct_regions(path, label):
+    cols=["chr","start","end","meth","pc_chr","pc_start","pc_end","compartment"]
+    df=pd.read_csv(path, sep="\t", header=None, names=cols,
+                   dtype={"chr":str,"start":np.int64,"end":np.int64,"meth":float,
+                          "pc_chr":str,"pc_start":np.int64,"pc_end":np.int64,"compartment":str})
+    df["chr"]=df["chr"].map(add_chr); df["pc_chr"]=df["pc_chr"].map(add_chr)
+    df["locus"]=df["chr"]+":"+df["start"].astype(str)
+    return df[["locus","chr","start","pc_chr","pc_start","pc_end",]].assign(**{f"meth_{label}":df["meth"].values})
+
+def load_pc1_bedgraph(path):
+    with open(path,"r") as fh:
+        first=fh.readline()
+    skip=1 if first.lower().startswith("track") else 0
+    pc1=pd.read_csv(path, sep="\t", header=None, skiprows=skip,
+                    names=["pc_chr","pc_start","pc_end","pc1"],
+                    dtype={"pc_chr":str,"pc_start":np.int64,"pc_end":np.int64,"pc1":float})
+    pc1["pc_chr"]=pc1["pc_chr"].map(str)
+    return pc1
+
+def pair_merge(wt, treat, pc1):
+    wt_pc1=wt.merge(pc1, how="left",
+                    left_on=["pc_chr","pc_start","pc_end"],
+                    right_on=["pc_chr","pc_start","pc_end"])
+    m=wt_pc1.merge(treat[["locus",treat.columns[-1]]], on="locus", how="inner")
+    return m
+
+def running_stats(x_pc1, y_vals, nbins=60):
+    bins=np.linspace(-1.0, 1.0, nbins+1)
+    cats=np.digitize(x_pc1, bins)-1
+    centers=0.5*(bins[:-1]+bins[1:])
+    med=np.full(nbins, np.nan); q10=np.full(nbins, np.nan); q90=np.full(nbins, np.nan)
+    for i in range(nbins):
+        vals=y_vals[cats==i]
+        vals=vals[np.isfinite(vals)]
+        if vals.size>0:
+            med[i]=np.median(vals)
+            q10[i]=np.quantile(vals, 0.10)
+            q90[i]=np.quantile(vals, 0.90)
+    return centers, med, q10, q90
+
+def plot_metric(agg, metric_col, label, out_prefix, xmax_cap):
+    # x-limits from |x| 99.5% quantile, capped
+    x=agg[metric_col].to_numpy()
+    x_abs_q=np.nanquantile(np.abs(x), 0.995) if np.isfinite(x).any() else 1.0
+    xmax=float(min(max(x_abs_q, 0.25), xmax_cap))
+    xlim=(-xmax, xmax); ylim=(-1.0, 1.0)
+
+    centers, med, q10, q90 = running_stats(agg["pc1"].to_numpy(), x, nbins=60)
+
+    # HEXBIN (preferred)
+    fig=plt.figure(figsize=(5.2,5.6), dpi=220); ax=fig.gca()
+    hb=ax.hexbin(x, agg["pc1"], gridsize=160, extent=(xlim[0], xlim[1], ylim[0], ylim[1]),
+                 mincnt=1, bins='log')
+    ax.axvline(0, linewidth=0.8); ax.axhline(0, linewidth=0.8)
+    ax.set_xlim(*xlim); ax.set_ylim(*ylim)
+    ax.set_xlabel(label); ax.set_ylabel("Compartment (Hi-C PC1)")
+    cbar=plt.colorbar(hb, ax=ax); cbar.set_label("Counts (log)")
+    ax.plot(med, centers, linewidth=1.5)
+    ax.plot(q10, centers, linestyle="--", linewidth=0.9)
+    ax.plot(q90, centers, linestyle="--", linewidth=0.9)
+    fig.tight_layout(); fig.savefig(out_prefix+"_hexbin.png"); plt.close(fig)
+
+    # HIST2D (alternate)
+    fig=plt.figure(figsize=(5.2,5.6), dpi=220); ax=fig.gca()
+    h=ax.hist2d(x, agg["pc1"], bins=[200,200], range=[list(xlim), list(ylim)], norm=LogNorm())
+    ax.axvline(0, linewidth=0.8); ax.axhline(0, linewidth=0.8)
+    ax.set_xlim(*xlim); ax.set_ylim(*ylim)
+    ax.set_xlabel(label); ax.set_ylabel("Compartment (Hi-C PC1)")
+    cb=plt.colorbar(h[3], ax=ax); cb.set_label("Density (log)")
+    ax.plot(med, centers, linewidth=1.2)
+    ax.plot(q10, centers, linestyle="--", linewidth=0.8)
+    ax.plot(q90, centers, linestyle="--", linewidth=0.8)
+    fig.tight_layout(); fig.savefig(out_prefix+"_hist2d.png"); plt.close(fig)
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--work-dir", required=True)
+    ap.add_argument("--pc1-bedgraph", required=True)
+    ap.add_argument("--outdir", required=True)
+    ap.add_argument("--win-size", type=int, default=5000)
+    ap.add_argument("--min-cpg", type=int, default=5)
+    ap.add_argument("--pseudo", type=float, default=1e-3)
+    ap.add_argument("--xmax-cap", type=float, default=3.0)
+    args=ap.parse_args()
+
+    outdir=os.path.join(args.outdir,"win5k_l2fc")
+    os.makedirs(outdir, exist_ok=True)
+
+    pc1=load_pc1_bedgraph(args.pc1_bedgraph)
+    log(f"[INFO] PC1 rows: {len(pc1):,}; range [{pc1.pc1.min():.3f},{pc1.pc1.max():.3f}]")
+
+    conds={"WT":"0-0","OSMI4":"0-50","GlcN":"6-0","OSMI4+GlcN":"6-50"}
+    treatments=["OSMI4","GlcN","OSMI4+GlcN"]
+    eps=args.pseudo
+    w=args.win_size; win_kb=w//1000
+
+    for mod in ["mc","hmc","modc"]:
+        log(f"[INFO] === {mod} ===")
+        paths={k: os.path.join(args.work_dir,f"{v}_{mod}_pct_regions.tsv") for k,v in conds.items()}
+        wt=load_pct_regions(paths["WT"],"WT")
+        n_wt=len(wt); log(f"[INFO] WT CpGs: {n_wt:,}")
+
+        for t in treatments:
+            treat=load_pct_regions(paths[t], t)
+            pair=pair_merge(wt, treat, pc1)
+            n_match_pc1=np.isfinite(pair["pc1"]).sum()
+            log(f"[INFO] {t}: loci after join={len(pair):,}; PC1 matched={n_match_pc1:,} ({n_match_pc1/len(pair)*100:.1f}%)")
+
+            # per-CpG log2FC
+            pair["l2fc_cpg"]=np.log2((pair[f"meth_{t}"]+eps)/(pair["meth_WT"]+eps))
+
+            # windowing
+            pair["win_start"]=(pair["start"]//w)*w
+            pair["win_end"]=pair["win_start"]+w
+
+            # aggregate per window
+            gcols=["chr","win_start","win_end","pc_chr","pc_start","pc_end"]
+            agg=(pair.groupby(gcols, as_index=False)
+                     .agg(pc1=("pc1","first"),
+                          n_cpg=("locus","size"),
+                          l2fc_median=("l2fc_cpg","median"),
+                          l2fc_mean=("l2fc_cpg","mean"),
+                          wt_median=("meth_WT","median"),
+                          tr_median=(f"meth_{t}","median"),
+                          wt_mean=("meth_WT","mean"),
+                          tr_mean=(f"meth_{t}","mean"))
+                 )
+            agg=agg[np.isfinite(agg["pc1"])]
+            before_filter=len(agg)
+            agg=agg[agg["n_cpg"]>=args.min_cpg]
+            log(f"[INFO] {t}: windows total={before_filter:,}; kept (≥{args.min_cpg} CpGs)={len(agg):,}")
+
+            # log2FC of medians & of means (requested)
+            agg["l2fc_of_medians"]=np.log2((agg["tr_median"]+eps)/(agg["wt_median"]+eps))
+            agg["l2fc_of_means"]=np.log2((agg["tr_mean"]+eps)/(agg["wt_mean"]+eps))
+
+            # stats
+            for col in ["l2fc_median","l2fc_mean","l2fc_of_medians","l2fc_of_means"]:
+                vals=agg[col].to_numpy(); vals=vals[np.isfinite(vals)]
+                if vals.size:
+                    q05,q50,q95=np.quantile(vals,[0.05,0.50,0.95])
+                    log(f"[STAT] {mod} {t} {col}: min {vals.min():.3f}, q05 {q05:.3f}, median {q50:.3f}, q95 {q95:.3f}, max {vals.max():.3f}")
+
+            # save table
+            out_tsv=os.path.join(outdir, f"{mod}_{t}_window5kb_log2fc.tsv.gz")
+            agg.to_csv(out_tsv, sep="\t", index=False, compression="gzip")
+            log(f"[OK] wrote {out_tsv}  rows={len(agg):,}")
+
+            # PLOTS: median-of-per-CpG and mean-of-window
+            label_med=f"log2FC (median of per-CpG, {win_kb}kb)"
+            out_prefix_med=os.path.join(outdir, f"{mod}_{t}_win5kb_log2fc")
+            plot_metric(agg, "l2fc_median", label_med, out_prefix_med, args.xmax_cap)
+
+            label_meanwin=f"log2FC (ratio of window means, {win_kb}kb)"
+            out_prefix_meanwin=os.path.join(outdir, f"{mod}_{t}_win5kb_log2fc_of_means")
+            plot_metric(agg, "l2fc_of_means", label_meanwin, out_prefix_meanwin, args.xmax_cap)
+
+if __name__=="__main__":
+    main()
+PYEOF
+chmod +x "$PY_SCRIPT"
+log "Python script (log2FC + mean-of-window): $PY_SCRIPT"
+step_ok
+
+# ───────────────────────── 4) Run pooled pipeline (log2FC) ─────────────────────────
+step "Run 5kb pooled pipeline (log2FC + mean-of-window)"
+python3 "$PY_SCRIPT" \
+  --work-dir "$WORK_DIR" \
+  --pc1-bedgraph "$PC1_BG" \
+  --outdir "$OUTDIR" \
+  --win-size "$WIN_SIZE" \
+  --min-cpg "$MIN_CPG" \
+  --pseudo "$PSEUDO" \
+  --xmax-cap "$XMAX_CAP"
+step_ok
+
+# ───────────────────────── 5) Summarize outputs ─────────────────────────
+step "Summarize outputs"
+log "PNGs — HEXBIN (median of per-CpG):"
+find "$OUTDIR/win5k_l2fc" -maxdepth 1 -type f -name "*_win5kb_log2fc_hexbin.png" | sort | sed 's/^/  - /' || true
+log "PNGs — HEXBIN (ratio of window means):"
+find "$OUTDIR/win5k_l2fc" -maxdepth 1 -type f -name "*_win5kb_log2fc_of_means_hexbin.png" | sort | sed 's/^/  - /' || true
+log "Alternate HIST2D versions also written."
+log "Window tables:"
+find "$OUTDIR/win5k_l2fc" -maxdepth 1 -type f -name "*_window5kb_log2fc.tsv.gz" | sort | sed 's/^/  - /' || true
+step_ok
+log "All done."
+
